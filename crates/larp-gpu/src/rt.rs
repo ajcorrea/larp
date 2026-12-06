@@ -232,6 +232,39 @@ pub(crate) fn off() -> bool {
 /// copy (which records nothing) is the smallest it hands out, never 0 or stale bytes.
 const OFF_SIZE: u64 = 256;
 
+/// While [`off`]: the title's calls that recorded nothing (builds, rehydrates, copies), the
+/// compacted-size asks answered [`OFF_SIZE`] at the build and at the copy of a slot
+/// ([`size_copied`]), and, beside them, the structure work this layer recorded on the card
+/// after the empty top level (builds, copies): the last two stay 0 while off. Said by
+/// [`off_said`].
+static OFF_COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+const OFF_BUILDS: usize = 0;
+const OFF_REHYDRATES: usize = 1;
+const OFF_COPIES: usize = 2;
+const OFF_ANSWERED: usize = 3;
+const OFF_SIZE_COPIED: usize = 4;
+const HOST_BUILDS: usize = 5;
+const HOST_COPIES: usize = 6;
+
+/// Counts one of [`OFF_COUNTS`] and, while [`off`], says them all when the count reaches a
+/// power of two (1, 2, 4, ...): a run's log shows what off did without a report of its own.
+fn off_said(which: usize) {
+    let n = OFF_COUNTS[which].fetch_add(1, Ordering::Relaxed) + 1;
+    if off() && n.is_power_of_two() {
+        let get = |i: usize| OFF_COUNTS[i].load(Ordering::Relaxed);
+        tracing::info!(
+            title_builds_skipped = get(OFF_BUILDS),
+            title_rehydrates_skipped = get(OFF_REHYDRATES),
+            title_copies_skipped = get(OFF_COPIES),
+            sizes_answered_at_build = get(OFF_ANSWERED),
+            sizes_answered_at_copy = get(OFF_SIZE_COPIED),
+            host_builds_recorded = get(HOST_BUILDS),
+            host_copies_recorded = get(HOST_COPIES),
+            "host ray tracing off: what the title asked and what reached the card"
+        );
+    }
+}
+
 /// The post-build slots of the title's staging buffer answered [`OFF_SIZE`] while [`off`]: the
 /// title's copy of one into its readback buffer is answered the same ([`size_copied`]).
 static OFF_SLOTS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
@@ -263,6 +296,7 @@ fn answer_off(list: usize, count: u32, descs: *const u8) {
             l.defer_write(dest as *mut u8, crate::queue::Written::Value(OFF_SIZE), 8);
             OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(dest);
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
+            off_said(OFF_ANSWERED);
         }
     });
     if done.is_none() {
@@ -1002,6 +1036,7 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
     if OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(from as u64)) {
         l.defer_write(to as *mut u8, crate::queue::Written::Value(OFF_SIZE), 8);
         C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
+        off_said(OFF_SIZE_COPIED);
         return true;
     }
     let Some((post, at)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get(&(from as u64)).cloned() else {
@@ -2154,6 +2189,7 @@ struct Job {
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
     if off() {
+        off_said(OFF_BUILDS);
         answer_off(list, count, descs);
         return;
     }
@@ -2275,6 +2311,7 @@ fn post_asks(d: u64) -> Vec<u64> {
 pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const u64) {
     let Some(ready) = ready() else { return };
     if off() {
+        off_said(OFF_REHYDRATES);
         return;
     }
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
@@ -2314,6 +2351,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
 pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let Some(ready) = ready() else { return };
     if off() {
+        off_said(OFF_COPIES);
         return;
     }
     const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
@@ -2408,6 +2446,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
+        off_said(HOST_COPIES);
         if let (Some(f), Some(r)) = (&from_range, &range) {
             let copies = &ready.copies;
             copies.copy.bind(l);
@@ -3477,6 +3516,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            off_said(HOST_BUILDS);
         }
         l4.ResourceBarrier(&[uav_barrier()]);
     }
