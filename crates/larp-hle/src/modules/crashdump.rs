@@ -24,7 +24,13 @@ const ERROR_NOT_SUPPORTED: u32 = 50;
 /// `LARP_TITLE_MINIDUMP=1` (read once): the title's minidumps are written.
 fn written() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_TITLE_MINIDUMP").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| opted_in(std::env::var_os("LARP_TITLE_MINIDUMP").as_deref()))
+}
+
+/// `LARP_TITLE_MINIDUMP`'s value asks for the dump: `1`, spaces around it ignored (`cmd.exe`'s
+/// `set LARP_TITLE_MINIDUMP=1 && larp.exe` keeps the space before `&&`).
+fn opted_in(value: Option<&std::ffi::OsStr>) -> bool {
+    value.and_then(|v| v.to_str()).is_some_and(|v| v.trim() == "1")
 }
 
 pub extern "system" fn MiniDumpWriteDump(
@@ -55,5 +61,26 @@ pub(crate) fn module() -> HleModule {
         name: "crashdump",
         dlls: &["dbghelp.dll"],
         exports: vec![hle_export!(MiniDumpWriteDump)],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::opted_in;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn one_with_spaces_opts_in() {
+        for v in ["1", "1 ", " 1", " 1 ", "1\t"] {
+            assert!(opted_in(Some(OsStr::new(v))), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn anything_else_stays_out() {
+        assert!(!opted_in(None));
+        for v in ["", " ", "0", "true", "on", "11", "1 1"] {
+            assert!(!opted_in(Some(OsStr::new(v))), "{v:?}");
+        }
     }
 }
